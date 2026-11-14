@@ -10,6 +10,7 @@
 | TTS（wav） | `POST https://ai.rosiwit.com/gateway/api/v1/audio/speech` | `POST http://192.168.31.45:3100/v1/audio/speech` |
 | TTS 流式（PCM16 帧） | `POST https://ai.rosiwit.com/gateway/api/v1/audio/speech/stream` | `POST http://192.168.31.45:3100/v1/audio/speech/stream` |
 | ASR 实时（WS） | `wss://ai.xzrobot.com/gateway/api/v1/audio/transcriptions/stream` | `ws://192.168.31.45:3100/v1/audio/transcriptions/stream` 或 `wss://192.168.31.45/gateway/api/v1/audio/transcriptions/stream` |
+| MOSS 云端转写 | `POST https://ai.xzrobot.com/api/v1/moss/transcriptions` | `POST http://192.168.31.45:3100/api/v1/moss/transcriptions` |
 
 根路径 `/v1/audio/*` 也做了同样的反代（`https://ai.rosiwit.com/v1/audio/...`），方便 OpenAI SDK 兼容客户端。
 
@@ -28,6 +29,7 @@ Authorization: Bearer <网关 API Key>
 |---|---|---|
 | `voice-asr` | `qwen3-asr-0.6b` | 短音频、非流式 |
 | `voice-asr-moss` | `moss-transcribe-diarize` | 会议转写、长音频、SSE 流式 |
+| `moss-transcribe-diarize-pro` | `moss-transcribe-diarize-pro`（MOSS 云端） | 多说话人转写、热词、SSE |
 | `voice-tts` | Qwen3-TTS CustomVoice（`voice: default`） | 语音合成 |
 
 ASR 可以省略 `model`：
@@ -111,13 +113,104 @@ wss://ai.xzrobot.com/gateway/api/v1/audio/transcriptions/stream?model=voice-asr&
 
 如果必须在 `ai.rosiwit.com` 上使用 WS，需要改 `118.31.13.249` 前置 nginx（增加 `Upgrade`/`Connection` 转发），或新增一个直连 `36.154.118.170` 的子域名（需要匹配的 `*.rosiwit.com` 证书）。
 
+## MOSS 云端转写（moss-transcribe-diarize-pro）
+
+网关把 MOSS 官方 API 的多说话人转写收口到自己的 Key 下，上游 Key 保存在 `MOSS` provider 里。
+
+### 后台配置
+
+- Provider：类型 `MOSS`，Base URL `https://api.mosi.cn`，路径 `/v1/audio/transcriptions`
+- Model：`moss-transcribe-diarize-pro`，价格全 0（音频不计费）
+- 给需要的网关 Key 授权该模型
+
+创建 MOSS provider 时后台默认不写 `OPENAI_CHAT` protocol，路径默认填 `/v1/audio/transcriptions`。
+
+### 入口
+
+| 入口 | 说明 |
+|---|---|
+| `POST https://ai.xzrobot.com/api/v1/moss/transcriptions` | MOSS 专用入口，模型固定为 `moss-transcribe-diarize-pro`，请求里可省略 `model` |
+| `POST https://ai.xzrobot.com/gateway/api/v1/audio/transcriptions` | 通用入口，需传 `model=moss-transcribe-diarize-pro` |
+
+两种入口都使用 `Authorization: Bearer <网关 API Key>`，共享限流。
+
+### 输入方式
+
+multipart 本地文件：
+
+```bash
+curl -X POST "https://ai.xzrobot.com/api/v1/moss/transcriptions" \
+  -H "Authorization: Bearer $GATEWAY_KEY" \
+  -F file=@meeting.mp3 \
+  -F diarize=true \
+  -F response_format=json
+```
+
+JSON `file_id`（先通过 MOSS `/v1/files` 上传）：
+
+```bash
+curl -X POST "https://ai.xzrobot.com/api/v1/moss/transcriptions" \
+  -H "Authorization: Bearer $GATEWAY_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"file_id":"<file_id>","diarize":true,"response_format":"json"}'
+```
+
+JSON 公网 URL（`url` / `audio_url` 二选一）：
+
+```bash
+curl -X POST "https://ai.xzrobot.com/api/v1/moss/transcriptions" \
+  -H "Authorization: Bearer $GATEWAY_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"https://example.com/meeting.mp3","diarize":true}'
+```
+
+`diarize`、`keyterms`（JSON 数组字符串）、`response_format`、`stream` 原样透传。返回的 `text`、`segments[].speaker`、SSE 事件与 MOSS 官网一致。
+
+SSE 流式：
+
+```bash
+curl -N -X POST "https://ai.xzrobot.com/api/v1/moss/transcriptions" \
+  -H "Authorization: Bearer $GATEWAY_KEY" \
+  -F file=@meeting.mp3 \
+  -F diarize=true \
+  -F stream=true \
+  -F response_format=verbose_json
+```
+
+### 限制与错误
+
+- 单文件最大 512MB（`AUDIO_MAX_FILE_MB` 可调），MOSS 侧最长 60 分钟
+- 超过上限返回 `413 file_too_large`
+- JSON 输入必须且只能传 `file_id` / `url` / `audio_url` 之一，否则 `400 invalid_input_source`
+- 本期不支持 `async=true`，返回 `400 async_not_supported`
+- 老的 `voice-asr` / `voice-asr-moss` 仍限 30MB，不受 `AUDIO_MAX_FILE_MB` 放宽影响
+
+### 部署
+
+- 网关镜像已升到 `node:22-alpine`，需要重新构建 `ai-gateway-service`
+- `admin` 执行 `npm run db:push` 应用 `MOSS` 枚举
+- 45 上 nginx（`ai-services.conf`）增加：
+
+```nginx
+location /api/v1/ {
+    proxy_pass http://127.0.0.1:3100/api/v1/;
+    client_max_body_size 512m;
+    proxy_request_buffering off;
+    proxy_buffering off;
+    proxy_read_timeout 3600s;
+}
+```
+
+- 原有 `/gateway/api/v1/audio/` 的 `client_max_body_size` 也需同步放到 512m
+
 ## 部署位置
 
 - 网关 provider：
   - `Voice` → `http://192.168.31.45:19811`（短音频 ASR / TTS）
   - `Voice-MOSS` → `http://192.168.31.34:8311`（会议转写 ASR，SSE）
-- 模型：`voice-asr`、`voice-asr-moss`、`voice-tts`（价格 0）
-- nginx：`ai-services.conf` 的 `/gateway/api/v1/audio/` 与 `/v1/audio/` location（`proxy_buffering off`、`proxy_request_buffering off`、WS Upgrade、3600s）
+  - `MOSS` → `https://api.mosi.cn`（MOSS 官方多说话人转写，`moss-transcribe-diarize-pro`）
+- 模型：`voice-asr`、`voice-asr-moss`、`voice-tts`、`moss-transcribe-diarize-pro`（价格 0）
+- nginx：`ai-services.conf` 的 `/gateway/api/v1/audio/`、`/v1/audio/` 与 `/api/v1/` location（`proxy_buffering off`、`proxy_request_buffering off`、WS Upgrade、3600s）
 - 语音服务：45 上的 `enterprise-voice-api-45`（19811）；会议转写服务在 34 的 `8311` 端口。
 
 ## 已知限制
@@ -125,4 +218,5 @@ wss://ai.xzrobot.com/gateway/api/v1/audio/transcriptions/stream?model=voice-asr&
 - 音频请求不写 `UsageRecord`（没有 token 口径），目前只走网关访问日志与限流。
 - `voice-asr`（qwen3）适合短音频，单次上限约 300 秒；长会议请用 `voice-asr-moss` + `stream=true`。
 - 会议转写网关侧使用独立 undici dispatcher，已关闭 5 分钟 body/headers 超时；仍受 nginx 3600 秒限制。
+- MOSS 云端转写本期不支持 `async=true` 和任务查询；大文件先落盘到系统临时目录再转发，并发上传会叠加磁盘占用。
 - 公网 WS 受 WAF 限制（见上）。
