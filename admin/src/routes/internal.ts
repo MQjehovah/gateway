@@ -16,6 +16,7 @@ function authTypeFor(type: string): string {
   switch (type) {
     case 'ANTHROPIC': return 'anthropic';
     case 'GOOGLE': return 'google';
+    case 'MOSS': return 'bearer';
     default: return 'bearer';
   }
 }

@@ -1,7 +1,7 @@
 import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import crypto from 'crypto';
 import { PrismaClient } from '@prisma/client';
-import { PROTOCOLS } from '../protocols.js';
+import { PROTOCOLS, defaultProviderPath, createsOpenAiChatProtocol } from '../protocols.js';
 import { writeAudit } from '../audit.js';
 import { encryptionKey } from '../env.js';
 
@@ -64,6 +64,11 @@ async function testProviderConnection(type: string, baseUrl: string, apiKey: str
           headers: { Authorization: `Bearer ${apiKey}` }, signal
         });
         break;
+      case 'MOSS':
+        res = await fetch(`${base}/v1/models`, {
+          headers: { Authorization: `Bearer ${apiKey}` }, signal
+        });
+        break;
       default:
         return { ok: false, status: 0, detail: `不支持的类型: ${type}` };
     }
@@ -81,7 +86,7 @@ async function testProviderConnection(type: string, baseUrl: string, apiKey: str
 
 interface CreateProviderBody {
   name: string;
-  type: 'OPENAI' | 'ANTHROPIC' | 'GOOGLE' | 'HUGGINGFACE' | 'DEEPSEEK';
+  type: 'OPENAI' | 'ANTHROPIC' | 'GOOGLE' | 'HUGGINGFACE' | 'DEEPSEEK' | 'MOSS';
   baseUrl: string;
   path?: string;
   apiKey: string;
@@ -123,6 +128,7 @@ export async function providerRoutes(fastify: FastifyInstance) {
     }
 
     const encryptedKey = encrypt(req.body.apiKey, ENCRYPTION_KEY);
+    const providerPath = req.body.path || defaultProviderPath(req.body.type);
 
     const provider = await prisma.$transaction(async (tx) => {
       const p = await tx.provider.create({
@@ -130,16 +136,18 @@ export async function providerRoutes(fastify: FastifyInstance) {
           name: req.body.name,
           type: req.body.type,
           baseUrl: req.body.baseUrl,
-          path: req.body.path || '/chat/completions',
+          path: providerPath,
           apiKey: encryptedKey
         }
       });
 
-      await tx.providerProtocol.upsert({
-        where: { providerId_protocol: { providerId: p.id, protocol: 'OPENAI_CHAT' } },
-        create: { providerId: p.id, protocol: 'OPENAI_CHAT', path: req.body.path || null },
-        update: {}
-      });
+      if (createsOpenAiChatProtocol(req.body.type)) {
+        await tx.providerProtocol.upsert({
+          where: { providerId_protocol: { providerId: p.id, protocol: 'OPENAI_CHAT' } },
+          create: { providerId: p.id, protocol: 'OPENAI_CHAT', path: req.body.path || null },
+          update: {}
+        });
+      }
 
       return p;
     });

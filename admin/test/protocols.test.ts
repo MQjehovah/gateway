@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { effectiveProtocolPath } from '../src/protocols.js';
+import { effectiveProtocolPath, defaultProviderPath, createsOpenAiChatProtocol } from '../src/protocols.js';
 
 test('effectiveProtocolPath: null path uses protocol default', () => {
   assert.equal(effectiveProtocolPath('OPENAI_CHAT', null), '/chat/completions');
@@ -14,4 +14,11 @@ test('effectiveProtocolPath: custom path overrides default', () => {
 
 test('effectiveProtocolPath: empty string path treated as unset', () => {
   assert.equal(effectiveProtocolPath('OPENAI_CHAT', ''), '/chat/completions');
+});
+
+test('MOSS provider 默认走转写路径且不创建 chat protocol', () => {
+  assert.equal(defaultProviderPath('MOSS'), '/v1/audio/transcriptions');
+  assert.equal(createsOpenAiChatProtocol('MOSS'), false);
+  assert.equal(defaultProviderPath('OPENAI'), '/chat/completions');
+  assert.equal(createsOpenAiChatProtocol('OPENAI'), true);
 });

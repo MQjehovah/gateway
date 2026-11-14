@@ -22,6 +22,7 @@
         <el-option label="Anthropic" value="ANTHROPIC" />
         <el-option label="Google" value="GOOGLE" />
         <el-option label="Hugging Face" value="HUGGINGFACE" />
+        <el-option label="MOSS" value="MOSS" />
       </el-select>
       <el-button :icon="Refresh" circle @click="loadProviders" />
     </section>
@@ -180,12 +181,13 @@
           <el-input v-model="form.name" placeholder="例如：OpenAI 官方" />
         </el-form-item>
         <el-form-item label="类型" prop="type">
-          <el-select v-model="form.type" style="width: 100%">
+          <el-select v-model="form.type" style="width: 100%" @change="onTypeChange">
             <el-option label="OpenAI" value="OPENAI" />
             <el-option label="Anthropic" value="ANTHROPIC" />
             <el-option label="Google" value="GOOGLE" />
             <el-option label="Hugging Face" value="HUGGINGFACE" />
             <el-option label="DeepSeek" value="DEEPSEEK" />
+            <el-option label="MOSS" value="MOSS" />
           </el-select>
         </el-form-item>
         <el-form-item label="Base URL" prop="baseUrl">
@@ -315,8 +317,12 @@ const filtered = computed(() => providers.value.filter(p =>
 
 const modelsByProvider = (providerId: number) => models.value.filter(m => m.providerId === providerId);
 
-const typeLabel = (t: string) => ({ OPENAI: 'OpenAI', ANTHROPIC: 'Anthropic', GOOGLE: 'Google', HUGGINGFACE: 'Hugging Face', DEEPSEEK: 'DeepSeek' })[t] || t;
-const pAbbr = (t: string) => ({ OPENAI: 'OA', ANTHROPIC: 'AN', GOOGLE: 'GO', HUGGINGFACE: 'HF', DEEPSEEK: 'DS' })[t] || '?';
+const typeLabel = (t: string) => ({ OPENAI: 'OpenAI', ANTHROPIC: 'Anthropic', GOOGLE: 'Google', HUGGINGFACE: 'Hugging Face', DEEPSEEK: 'DeepSeek', MOSS: 'MOSS' })[t] || t;
+const pAbbr = (t: string) => ({ OPENAI: 'OA', ANTHROPIC: 'AN', GOOGLE: 'GO', HUGGINGFACE: 'HF', DEEPSEEK: 'DS', MOSS: 'MS' })[t] || '?';
+
+const onTypeChange = (type: string) => {
+  form.value.path = type === 'MOSS' ? '/v1/audio/transcriptions' : '/chat/completions';
+};
 
 const loadProviders = async () => {
   loading.value = true;
