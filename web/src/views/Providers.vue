@@ -181,7 +181,7 @@
           <el-input v-model="form.name" placeholder="例如：OpenAI 官方" />
         </el-form-item>
         <el-form-item label="类型" prop="type">
-          <el-select v-model="form.type" style="width: 100%" @change="onTypeChange">
+          <el-select v-model="form.type" style="width: 100%" :disabled="!!editingId" @change="onTypeChange">
             <el-option label="OpenAI" value="OPENAI" />
             <el-option label="Anthropic" value="ANTHROPIC" />
             <el-option label="Google" value="GOOGLE" />

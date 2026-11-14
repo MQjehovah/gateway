@@ -112,12 +112,12 @@
 
 - 更新 `gateway/docs/audio-gateway.md`：新增「MOSS 云端转写」小节，写清公网入口 `https://ai.xzrobot.com/api/v1/moss/transcriptions`、provider/model 配置、三种输入示例、SSE 示例、本期不支持 `async`、512MB/60 分钟限制
 - 生产 nginx（45 上 `ai-services.conf`，不在本仓库）：
-  - 新增 `location /api/v1/` → `http://127.0.0.1:3100/api/v1/`（整个 `/api/v1` 前缀转给网关，后续 MOSS 其他接口直接加在网关路由里，不用再改 nginx），`client_max_body_size 512m`、`proxy_buffering off`、`proxy_request_buffering off`、`proxy_read_timeout 3600s`
+  - 新增 `location /api/v1/` → `http://127.0.0.1:3100/api/v1/`（整个 `/api/v1` 前缀转给网关，后续 MOSS 其他接口直接加在网关路由里，不用再改 nginx），`client_max_body_size 520m`、`proxy_buffering off`、`proxy_request_buffering off`、`proxy_read_timeout 3600s`、`proxy_http_version 1.1`、`proxy_set_header Connection ""`
   - 网关本期只实现 `/api/v1/moss/transcriptions`，`/api/v1/*` 其他路径返回 404
-  - 原有 `/gateway/api/v1/audio/` 的 `client_max_body_size` 也需同步放到 512m
+  - 原有 `/gateway/api/v1/audio/` 与 `/v1/audio/` 的 `client_max_body_size` 也需同步放到 520m
   - 上线前确认 `/api/` 前缀没有被其他服务占用
-- `admin` 执行 `npm run db:push` 应用 `MOSS` 枚举
-- 网关镜像升 Node 22 后重新构建部署
+- 重新构建 `admin`、`web`、`gateway` 三个镜像（admin schema 与 web 表单都有改动），再在重建后的 admin 容器执行 `npm run db:push` 应用 `MOSS` 枚举
+- 网关镜像升 Node 22
 
 ## 七、留给实现者的决定
 

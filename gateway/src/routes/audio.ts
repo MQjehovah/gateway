@@ -176,7 +176,8 @@ function formForFile(
 function formHeaders(config: any, form: FormData): Record<string, string> {
   return {
     ...authHeaders(config.apiKey),
-    ...form.getHeaders()
+    ...form.getHeaders(),
+    'content-length': String(form.getLengthSync())
   };
 }
 
@@ -212,19 +213,23 @@ async function sendRequestResponse(reply: any, response: any, streamRequested: b
 async function forwardMossTranscription(
   reply: any,
   config: any,
+  model: string,
   fields: Record<string, string>,
   file: UploadedFile,
-  streamRequested: boolean
+  streamRequested: boolean,
+  signal: AbortSignal
 ) {
   if (isTruthyFlag(fields.async)) {
     return asrError(reply, 400, 'async transcription is not supported yet', 'async_not_supported');
   }
 
-  const form = formForFile(file, fields, MOSS_MODEL);
+  const upstreamModel = ASR_UPSTREAM_MODELS[model] ?? model;
+  const form = formForFile(file, fields, upstreamModel);
   const response = await undiciRequest(upstreamUrl(config.baseUrl, config.path || MOSS_ASR_PATH), {
     method: 'POST',
     headers: formHeaders(config, form),
     body: form,
+    signal,
     dispatcher: ASR_DISPATCHER
   });
   return sendRequestResponse(reply, response, streamRequested);
@@ -236,7 +241,8 @@ async function forwardLegacyTranscription(
   model: string,
   fields: Record<string, string>,
   file: UploadedFile,
-  streamRequested: boolean
+  streamRequested: boolean,
+  signal: AbortSignal
 ) {
   if (file.size > LEGACY_MAX_FILE_BYTES) {
     return asrError(reply, 413, 'file too large (max 30MB)', 'file_too_large');
@@ -248,6 +254,7 @@ async function forwardLegacyTranscription(
     method: 'POST',
     headers: formHeaders(config, form),
     body: form,
+    signal,
     dispatcher: ASR_DISPATCHER
   });
   return sendRequestResponse(reply, response, streamRequested);
@@ -255,44 +262,53 @@ async function forwardLegacyTranscription(
 
 async function handleTranscriptionJson(req: FastifyRequest, reply: any, forcedModel?: string) {
   const body: any = req.body && typeof req.body === 'object' ? req.body : {};
-
-  if (isTruthyFlag(body.async)) {
-    return asrError(reply, 400, 'async transcription is not supported yet', 'async_not_supported');
-  }
-
-  const sources = ['file_id', 'url', 'audio_url'].filter(
-    key => typeof body[key] === 'string' && body[key].trim()
-  );
-  if (sources.length !== 1) {
-    return asrError(reply, 400, 'exactly one of file_id, url, audio_url is required', 'invalid_input_source');
-  }
-
-  const streamRequested = isTruthyFlag(body.stream);
-  const model = forcedModel || gatewayModel(req, '') || (streamRequested ? ASR_STREAM_MODEL : ASR_MODEL);
-
-  const resolved = await resolveProvider(req, model);
-  if (!resolved.ok) {
-    return reply.status(resolved.status).send(resolved.body);
-  }
-  if (resolved.config.providerType !== 'MOSS') {
-    return asrError(reply, 400, 'JSON input is only supported for MOSS transcription', 'json_input_unsupported');
-  }
+  const abort = new AbortController();
+  const onClose = () => {
+    if (!reply.raw.writableEnded) abort.abort();
+  };
+  reply.raw.on('close', onClose);
 
   try {
-    const upstreamBody = { ...body, model: MOSS_MODEL };
+    if (isTruthyFlag(body.async)) {
+      return asrError(reply, 400, 'async transcription is not supported yet', 'async_not_supported');
+    }
+
+    const sources = ['file_id', 'url', 'audio_url'].filter(
+      key => typeof body[key] === 'string' && body[key].trim()
+    );
+    if (sources.length !== 1) {
+      return asrError(reply, 400, 'exactly one of file_id, url, audio_url is required', 'invalid_input_source');
+    }
+
+    const streamRequested = isTruthyFlag(body.stream);
+    const model = forcedModel || gatewayModel(req, '') || (streamRequested ? ASR_STREAM_MODEL : ASR_MODEL);
+
+    const resolved = await resolveProvider(req, model);
+    if (!resolved.ok) {
+      return reply.status(resolved.status).send(resolved.body);
+    }
+    if (resolved.config.providerType !== 'MOSS') {
+      return asrError(reply, 400, 'JSON input is only supported for MOSS transcription', 'json_input_unsupported');
+    }
+
+    const upstreamBody = { ...body, model: ASR_UPSTREAM_MODELS[model] ?? model };
     const response = await undiciRequest(
       upstreamUrl(resolved.config.baseUrl, resolved.config.path || MOSS_ASR_PATH),
       {
         method: 'POST',
         headers: { 'content-type': 'application/json', ...authHeaders(resolved.config.apiKey) },
         body: JSON.stringify(upstreamBody),
+        signal: abort.signal,
         dispatcher: ASR_DISPATCHER
       }
     );
     return sendRequestResponse(reply, response, streamRequested);
   } catch (err: any) {
+    if (abort.signal.aborted || reply.raw.destroyed) return;
     req.log.error(err, 'ASR JSON proxy failed');
     return proxyError(reply, 502, 'ASR upstream request failed');
+  } finally {
+    reply.raw.off('close', onClose);
   }
 }
 
@@ -305,10 +321,18 @@ async function handleTranscription(req: FastifyRequest, reply: any, forcedModel?
     return asrError(reply, 400, 'multipart/form-data required', 'invalid_multipart');
   }
 
+  const abort = new AbortController();
+  const onClose = () => {
+    if (!reply.raw.writableEnded) abort.abort();
+  };
+  reply.raw.on('close', onClose);
+
   let input: MultipartInput;
   try {
     input = await parseMultipart(req);
   } catch (err: any) {
+    reply.raw.off('close', onClose);
+    if (abort.signal.aborted || reply.raw.destroyed) return;
     req.log.warn(err, 'ASR multipart parse failed');
     if (err?.code === 'FST_REQ_FILE_TOO_LARGE') {
       return asrError(reply, 413, 'file too large', 'file_too_large');
@@ -330,16 +354,18 @@ async function handleTranscription(req: FastifyRequest, reply: any, forcedModel?
     }
 
     if (resolved.config.providerType === 'MOSS') {
-      return await forwardMossTranscription(reply, resolved.config, input.fields, input.file, streamRequested);
+      return await forwardMossTranscription(reply, resolved.config, model, input.fields, input.file, streamRequested, abort.signal);
     }
-    return await forwardLegacyTranscription(reply, resolved.config, model, input.fields, input.file, streamRequested);
+    return await forwardLegacyTranscription(reply, resolved.config, model, input.fields, input.file, streamRequested, abort.signal);
   } catch (err: any) {
+    if (abort.signal.aborted || reply.raw.destroyed) return;
     req.log.error(err, 'ASR proxy failed');
     if (!reply.raw.headersSent) {
       return proxyError(reply, 502, 'ASR upstream request failed');
     }
     reply.raw.destroy();
   } finally {
+    reply.raw.off('close', onClose);
     await input.cleanup();
   }
 }

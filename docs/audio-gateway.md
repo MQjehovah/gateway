@@ -187,21 +187,31 @@ curl -N -X POST "https://ai.xzrobot.com/api/v1/moss/transcriptions" \
 
 ### 部署
 
-- 网关镜像已升到 `node:22-alpine`，需要重新构建 `ai-gateway-service`
-- `admin` 执行 `npm run db:push` 应用 `MOSS` 枚举
+- 重新构建并启动三个镜像（管理后台的 schema 和 Web 表单也有改动，只重建 gateway 不够）：
+
+```bash
+docker compose build admin web gateway
+docker compose up -d admin web gateway
+```
+
+- 再在重建后的 admin 容器里执行 `npm run db:push` 应用 `MOSS` 枚举（旧镜像里的 schema 没有这个枚举）
 - 45 上 nginx（`ai-services.conf`）增加：
 
 ```nginx
 location /api/v1/ {
     proxy_pass http://127.0.0.1:3100/api/v1/;
-    client_max_body_size 512m;
+    client_max_body_size 520m;  # 文件上限 512MB + multipart 开销
     proxy_request_buffering off;
     proxy_buffering off;
     proxy_read_timeout 3600s;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
 }
 ```
 
-- 原有 `/gateway/api/v1/audio/` 的 `client_max_body_size` 也需同步放到 512m
+- 原有 `/gateway/api/v1/audio/` 与根路径 `/v1/audio/` 的 `client_max_body_size` 也需同步放到 520m
+
+说明：`file_id` 需要提前通过 MOSS 官方 `/v1/files` 上传获得，网关本期没有代理文件上传接口。
 
 ## 部署位置
 
