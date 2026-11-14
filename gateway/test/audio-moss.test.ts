@@ -71,6 +71,10 @@ before(async () => {
   upstream = Fastify();
   await upstream.register(multipart);
   upstream.post('/v1/audio/transcriptions', async (req, reply) => {
+    if (String(req.headers['content-type'] || '').includes('application/json')) {
+      lastRequest = { json: req.body };
+      return { text: 'hi', segments: [{ type: 'transcript.text.segment', id: 'seg_1', start: 0, end: 1, text: 'hi', speaker: 'S01' }] };
+    }
     const fields: Record<string, string> = {};
     let fileBytes = 0;
     const filenames: string[] = [];
@@ -217,4 +221,63 @@ test('上传成功后不残留临时目录', async () => {
     await new Promise(r => setTimeout(r, 50));
   }
   assert.deepEqual(leaked, []);
+});
+
+test('JSON file_id 透传并改写 model', async () => {
+  lastRequest = null;
+  const res = await gateway.inject({
+    method: 'POST', url: '/v1/audio/transcriptions',
+    headers: { authorization: 'Bearer test-key' },
+    payload: { model: 'moss-transcribe-diarize-pro', file_id: 'f_123', diarize: true, response_format: 'json' }
+  });
+  assert.equal(res.statusCode, 200);
+  assert.equal(lastRequest.json.model, 'moss-transcribe-diarize-pro');
+  assert.equal(lastRequest.json.file_id, 'f_123');
+  assert.equal(lastRequest.json.diarize, true);
+});
+
+test('JSON 同时传 file_id 和 url 返回 400 invalid_input_source', async () => {
+  const res = await gateway.inject({
+    method: 'POST', url: '/v1/audio/transcriptions',
+    headers: { authorization: 'Bearer test-key' },
+    payload: { model: 'moss-transcribe-diarize-pro', file_id: 'f_123', url: 'https://example.com/a.wav' }
+  });
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.json().error.code, 'invalid_input_source');
+});
+
+test('async=true 返回 400 async_not_supported', async () => {
+  const res = await gateway.inject({
+    method: 'POST', url: '/v1/audio/transcriptions',
+    headers: { authorization: 'Bearer test-key' },
+    payload: { model: 'moss-transcribe-diarize-pro', file_id: 'f_123', async: true }
+  });
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.json().error.code, 'async_not_supported');
+});
+
+test('/api/v1/moss/transcriptions 不传 model 也固定走 pro', async () => {
+  lastRequest = null;
+  const res = await gateway.inject({
+    method: 'POST', url: '/api/v1/moss/transcriptions',
+    headers: { authorization: 'Bearer test-key' },
+    payload: { file_id: 'f_456' }
+  });
+  assert.equal(res.statusCode, 200);
+  assert.equal(lastRequest.json.model, 'moss-transcribe-diarize-pro');
+});
+
+test('/api/v1/moss/transcriptions 的 multipart 也不需要 model', async () => {
+  lastRequest = null;
+  const { body, contentType } = multipartBody([
+    { name: 'file', filename: 'm.wav', contentType: 'audio/wav', data: Buffer.alloc(64, 2) },
+    { name: 'diarize', value: 'true' }
+  ]);
+  const res = await gateway.inject({
+    method: 'POST', url: '/api/v1/moss/transcriptions',
+    headers: { authorization: 'Bearer test-key', 'content-type': contentType },
+    payload: body
+  });
+  assert.equal(res.statusCode, 200);
+  assert.equal(lastRequest.fields.model, 'moss-transcribe-diarize-pro');
 });

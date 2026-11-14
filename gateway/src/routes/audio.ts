@@ -253,8 +253,54 @@ async function forwardLegacyTranscription(
   return sendRequestResponse(reply, response, streamRequested);
 }
 
+async function handleTranscriptionJson(req: FastifyRequest, reply: any, forcedModel?: string) {
+  const body: any = req.body && typeof req.body === 'object' ? req.body : {};
+
+  if (isTruthyFlag(body.async)) {
+    return asrError(reply, 400, 'async transcription is not supported yet', 'async_not_supported');
+  }
+
+  const sources = ['file_id', 'url', 'audio_url'].filter(
+    key => typeof body[key] === 'string' && body[key].trim()
+  );
+  if (sources.length !== 1) {
+    return asrError(reply, 400, 'exactly one of file_id, url, audio_url is required', 'invalid_input_source');
+  }
+
+  const streamRequested = isTruthyFlag(body.stream);
+  const model = forcedModel || gatewayModel(req, '') || (streamRequested ? ASR_STREAM_MODEL : ASR_MODEL);
+
+  const resolved = await resolveProvider(req, model);
+  if (!resolved.ok) {
+    return reply.status(resolved.status).send(resolved.body);
+  }
+  if (resolved.config.providerType !== 'MOSS') {
+    return asrError(reply, 400, 'JSON input is only supported for MOSS transcription', 'json_input_unsupported');
+  }
+
+  try {
+    const upstreamBody = { ...body, model: MOSS_MODEL };
+    const response = await undiciRequest(
+      upstreamUrl(resolved.config.baseUrl, resolved.config.path || MOSS_ASR_PATH),
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...authHeaders(resolved.config.apiKey) },
+        body: JSON.stringify(upstreamBody),
+        dispatcher: ASR_DISPATCHER
+      }
+    );
+    return sendRequestResponse(reply, response, streamRequested);
+  } catch (err: any) {
+    req.log.error(err, 'ASR JSON proxy failed');
+    return proxyError(reply, 502, 'ASR upstream request failed');
+  }
+}
+
 async function handleTranscription(req: FastifyRequest, reply: any, forcedModel?: string) {
   const contentType = String(req.headers['content-type'] || '');
+  if (contentType.includes('application/json')) {
+    return handleTranscriptionJson(req, reply, forcedModel);
+  }
   if (!contentType.includes('multipart/form-data')) {
     return asrError(reply, 400, 'multipart/form-data required', 'invalid_multipart');
   }
@@ -303,6 +349,11 @@ export async function audioRoutes(fastify: FastifyInstance) {
   fastify.post('/v1/audio/transcriptions', {
     preHandler: [fastify.authenticate, fastify.rateLimit]
   }, (req, reply) => handleTranscription(req, reply));
+
+  // ---------- ASR: MOSS 专用入口（模型固定为 moss-transcribe-diarize-pro） ----------
+  fastify.post('/api/v1/moss/transcriptions', {
+    preHandler: [fastify.authenticate, fastify.rateLimit]
+  }, (req, reply) => handleTranscription(req, reply, MOSS_MODEL));
 
   // ---------- TTS: JSON -> wav ----------
   fastify.post('/v1/audio/speech', {
