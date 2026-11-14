@@ -1,6 +1,12 @@
 import { FastifyInstance, FastifyRequest } from 'fastify';
 import { Readable } from 'node:stream';
-import { Agent, fetch } from 'undici';
+import { createReadStream, createWriteStream } from 'node:fs';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import FormData from 'form-data';
+import { Agent, fetch, request as undiciRequest } from 'undici';
 import { WebSocket } from 'ws';
 import { resolveProvider } from './helpers.js';
 
@@ -12,6 +18,9 @@ const ASR_UPSTREAM_MODELS: Record<string, string> = {
   [ASR_MODEL]: ASR_UPSTREAM_MODEL,
   [ASR_STREAM_MODEL]: 'moss-transcribe-diarize'
 };
+const MOSS_MODEL = 'moss-transcribe-diarize-pro';
+const MOSS_ASR_PATH = '/v1/audio/transcriptions';
+const LEGACY_MAX_FILE_BYTES = 30 * 1024 * 1024;
 const UPSTREAM_ASR_PATH = '/v1/audio/transcriptions';
 const UPSTREAM_ASR_STREAM_PATH = '/v1/audio/transcriptions/stream';
 const UPSTREAM_TTS_PATH = '/v1/audio/speech';
@@ -57,114 +66,243 @@ async function sendUpstreamText(reply: any, response: any) {
   return reply.send(text);
 }
 
-export async function audioRoutes(fastify: FastifyInstance) {
-  // ---------- ASR: multipart 上传（支持 SSE 流式） ----------
-  fastify.post('/v1/audio/transcriptions', {
-    preHandler: [fastify.authenticate, fastify.rateLimit]
-  }, async (req, reply) => {
-    let filePart: any = null;
-    let buffer: Buffer | null = null;
-    const fields: Record<string, string> = {};
+function asrError(reply: any, status: number, message: string, code: string) {
+  return reply.status(status).send({
+    error: { message, type: 'invalid_request_error', code }
+  });
+}
 
-    try {
-      // 用 parts() 而不是 file().fields：保证 file 之后出现的 stream/max_new_tokens 也被读取。
-      for await (const part of (req as any).parts()) {
-        if (part.type === 'file') {
-          if (filePart) {
-            part.file.resume();
-            continue;
-          }
-          filePart = part;
-          buffer = await part.toBuffer();
-        } else {
-          fields[part.fieldname] = String(part.value ?? '');
-        }
+function isTruthyFlag(value: unknown): boolean {
+  return ['1', 'true', 'yes', 'on'].includes(String(value ?? '').trim().toLowerCase());
+}
+
+function maxUploadBytes(): number {
+  const mb = Number(process.env.AUDIO_MAX_FILE_MB);
+  return (Number.isFinite(mb) && mb > 0 ? mb : 512) * 1024 * 1024;
+}
+
+interface UploadedFile {
+  path: string;
+  filename: string;
+  mimetype: string;
+  size: number;
+}
+
+interface MultipartInput {
+  fields: Record<string, string>;
+  file: UploadedFile | null;
+  cleanup: () => Promise<void>;
+}
+
+async function parseMultipart(req: FastifyRequest): Promise<MultipartInput> {
+  const dir = await mkdtemp(join(tmpdir(), 'gw-asr-'));
+  const cleanup = async () => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        await rm(dir, { recursive: true, force: true });
+        return;
+      } catch (err) {
+        if (attempt === 4) console.error('ASR cleanup failed', err);
+        await new Promise(resolve => setTimeout(resolve, 50));
       }
-    } catch (err: any) {
-      req.log.warn(err, 'ASR multipart parse failed');
-      return reply.status(400).send({
-        error: { message: 'invalid multipart body', type: 'invalid_request_error', code: 'invalid_multipart' }
-      });
+    }
+  };
+
+  const fields: Record<string, string> = {};
+  let file: UploadedFile | null = null;
+
+  try {
+    for await (const part of (req as any).parts({
+      limits: { fileSize: maxUploadBytes(), files: 1, fields: 64 }
+    })) {
+      if (part.type === 'file') {
+        const filename = String(part.filename || 'audio.wav').replace(/[\\/]/g, '_');
+        const path = join(dir, `${Date.now()}-${filename}`);
+        await pipeline(part.file, createWriteStream(path));
+        const info = await stat(path);
+        file = {
+          path,
+          filename,
+          mimetype: part.mimetype || 'application/octet-stream',
+          size: info.size
+        };
+      } else {
+        fields[part.fieldname] = String(part.value ?? '');
+      }
+    }
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
+
+  return { fields, file, cleanup };
+}
+
+function multipartModel(
+  req: FastifyRequest,
+  fields: Record<string, string>,
+  streamRequested: boolean,
+  forcedModel?: string
+): string {
+  if (forcedModel) return forcedModel;
+  const q = (req.query as any)?.model;
+  if (typeof q === 'string' && q.trim()) return q.trim();
+  const h = req.headers['x-gateway-model'];
+  if (typeof h === 'string' && h.trim()) return h.trim();
+  const f = String(fields.model || '').trim();
+  if (f) return f;
+  return streamRequested ? ASR_STREAM_MODEL : ASR_MODEL;
+}
+
+function formForFile(
+  file: UploadedFile,
+  fields: Record<string, string>,
+  upstreamModel: string
+): FormData {
+  const form = new FormData();
+  form.append('file', createReadStream(file.path), {
+    filename: file.filename,
+    contentType: file.mimetype,
+    knownLength: file.size
+  });
+  form.append('model', upstreamModel);
+  for (const [name, value] of Object.entries(fields)) {
+    if (name === 'model' || name === 'file') continue;
+    if (value.trim()) form.append(name, value.trim());
+  }
+  return form;
+}
+
+function formHeaders(config: any, form: FormData): Record<string, string> {
+  return {
+    ...authHeaders(config.apiKey),
+    ...form.getHeaders()
+  };
+}
+
+async function sendRequestResponse(reply: any, response: any, streamRequested: boolean) {
+  const rawType = response.headers['content-type'];
+  const contentType = Array.isArray(rawType) ? rawType[0] : (rawType || '');
+  const shouldStream = streamRequested || contentType.includes('text/event-stream');
+
+  if (response.statusCode < 200 || response.statusCode >= 300 || !shouldStream) {
+    const text = await response.body.text();
+    reply.status(response.statusCode);
+    reply.header('content-type', contentType || 'application/json');
+    return reply.send(text);
+  }
+
+  reply.hijack();
+  reply.raw.writeHead(response.statusCode, {
+    'content-type': contentType || 'text/event-stream; charset=utf-8',
+    'cache-control': response.headers['cache-control'] || 'no-cache',
+    'x-accel-buffering': response.headers['x-accel-buffering'] || 'no',
+    connection: 'keep-alive'
+  });
+
+  response.body.pipe(reply.raw);
+  response.body.on('error', () => {
+    try { reply.raw.destroy(); } catch { /* ignore */ }
+  });
+  reply.raw.on('close', () => {
+    response.body.destroy();
+  });
+}
+
+async function forwardMossTranscription(
+  reply: any,
+  config: any,
+  fields: Record<string, string>,
+  file: UploadedFile,
+  streamRequested: boolean
+) {
+  if (isTruthyFlag(fields.async)) {
+    return asrError(reply, 400, 'async transcription is not supported yet', 'async_not_supported');
+  }
+
+  const form = formForFile(file, fields, MOSS_MODEL);
+  const response = await undiciRequest(upstreamUrl(config.baseUrl, config.path || MOSS_ASR_PATH), {
+    method: 'POST',
+    headers: formHeaders(config, form),
+    body: form,
+    dispatcher: ASR_DISPATCHER
+  });
+  return sendRequestResponse(reply, response, streamRequested);
+}
+
+async function forwardLegacyTranscription(
+  reply: any,
+  config: any,
+  model: string,
+  fields: Record<string, string>,
+  file: UploadedFile,
+  streamRequested: boolean
+) {
+  if (file.size > LEGACY_MAX_FILE_BYTES) {
+    return asrError(reply, 413, 'file too large (max 30MB)', 'file_too_large');
+  }
+
+  const upstreamModel = ASR_UPSTREAM_MODELS[model] || ASR_UPSTREAM_MODEL;
+  const form = formForFile(file, fields, upstreamModel);
+  const response = await undiciRequest(upstreamUrl(config.baseUrl, UPSTREAM_ASR_PATH), {
+    method: 'POST',
+    headers: formHeaders(config, form),
+    body: form,
+    dispatcher: ASR_DISPATCHER
+  });
+  return sendRequestResponse(reply, response, streamRequested);
+}
+
+async function handleTranscription(req: FastifyRequest, reply: any, forcedModel?: string) {
+  const contentType = String(req.headers['content-type'] || '');
+  if (!contentType.includes('multipart/form-data')) {
+    return asrError(reply, 400, 'multipart/form-data required', 'invalid_multipart');
+  }
+
+  let input: MultipartInput;
+  try {
+    input = await parseMultipart(req);
+  } catch (err: any) {
+    req.log.warn(err, 'ASR multipart parse failed');
+    if (err?.code === 'FST_REQ_FILE_TOO_LARGE') {
+      return asrError(reply, 413, 'file too large', 'file_too_large');
+    }
+    return asrError(reply, 400, 'invalid multipart body', 'invalid_multipart');
+  }
+
+  try {
+    if (!input.file) {
+      return asrError(reply, 400, 'file is required', 'missing_file');
     }
 
-    if (!filePart || !buffer) {
-      return reply.status(400).send({
-        error: { message: 'file is required', type: 'invalid_request_error', code: 'missing_file' }
-      });
-    }
-
-    const streamRequested = ['1', 'true', 'yes', 'on'].includes(
-      String(fields.stream || '').trim().toLowerCase()
-    );
-    const formModel = String(fields.model || '').trim();
-    const model =
-      gatewayModel(req, '') ||
-      formModel ||
-      (streamRequested ? ASR_STREAM_MODEL : ASR_MODEL);
+    const streamRequested = isTruthyFlag(input.fields.stream);
+    const model = multipartModel(req, input.fields, streamRequested, forcedModel);
 
     const resolved = await resolveProvider(req, model);
     if (!resolved.ok) {
       return reply.status(resolved.status).send(resolved.body);
     }
 
-    try {
-      const form = new FormData();
-      const arrayBuffer = buffer.buffer.slice(
-        buffer.byteOffset,
-        buffer.byteOffset + buffer.byteLength
-      ) as ArrayBuffer;
-      const blob = new Blob([arrayBuffer], { type: filePart.mimetype || 'application/octet-stream' });
-      form.append('file', blob, filePart.filename || 'audio.wav');
-      form.append('model', ASR_UPSTREAM_MODELS[model] || ASR_UPSTREAM_MODEL);
-
-      for (const [name, value] of Object.entries(fields)) {
-        if (name === 'model' || name === 'file') continue;
-        if (value.trim()) form.append(name, value.trim());
-      }
-
-      const response = await fetch(upstreamUrl(resolved.config.baseUrl, UPSTREAM_ASR_PATH), {
-        method: 'POST',
-        headers: authHeaders(resolved.config.apiKey),
-        body: form as any,
-        dispatcher: ASR_DISPATCHER
-      });
-
-      const contentType = response.headers.get('content-type') || '';
-      const shouldStream = streamRequested || contentType.includes('text/event-stream');
-
-      if (!response.ok || !shouldStream) {
-        return sendUpstreamText(reply, response);
-      }
-      if (!response.body) {
-        return proxyError(reply, 502, 'ASR upstream returned empty stream');
-      }
-
-      reply.hijack();
-      reply.raw.writeHead(response.status, {
-        'content-type': contentType || 'text/event-stream; charset=utf-8',
-        'cache-control': response.headers.get('cache-control') || 'no-cache',
-        'x-accel-buffering': response.headers.get('x-accel-buffering') || 'no',
-        connection: 'keep-alive'
-      });
-
-      const stream = Readable.fromWeb(response.body as any);
-      stream.pipe(reply.raw);
-      stream.on('error', () => {
-        try { reply.raw.destroy(); } catch { /* ignore */ }
-      });
-      reply.raw.on('close', () => {
-        stream.destroy();
-        try { response.body?.cancel(); } catch { /* ignore */ }
-      });
-      return;
-    } catch (err: any) {
-      req.log.error(err, 'ASR proxy failed');
-      if (!reply.raw.headersSent) {
-        return proxyError(reply, 502, 'ASR upstream request failed');
-      }
-      reply.raw.destroy();
+    if (resolved.config.providerType === 'MOSS') {
+      return await forwardMossTranscription(reply, resolved.config, input.fields, input.file, streamRequested);
     }
-  });
+    return await forwardLegacyTranscription(reply, resolved.config, model, input.fields, input.file, streamRequested);
+  } catch (err: any) {
+    req.log.error(err, 'ASR proxy failed');
+    if (!reply.raw.headersSent) {
+      return proxyError(reply, 502, 'ASR upstream request failed');
+    }
+    reply.raw.destroy();
+  } finally {
+    await input.cleanup();
+  }
+}
+
+export async function audioRoutes(fastify: FastifyInstance) {
+  // ---------- ASR: multipart 上传（支持 SSE 流式） ----------
+  fastify.post('/v1/audio/transcriptions', {
+    preHandler: [fastify.authenticate, fastify.rateLimit]
+  }, (req, reply) => handleTranscription(req, reply));
 
   // ---------- TTS: JSON -> wav ----------
   fastify.post('/v1/audio/speech', {
