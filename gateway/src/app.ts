@@ -12,6 +12,7 @@ import { responsesRoutes } from './routes/responses.js';
 import { messagesRoutes } from './routes/messages.js';
 import { embeddingsRoutes } from './routes/embeddings.js';
 import { audioRoutes } from './routes/audio.js';
+import { mossLiveRoutes } from './routes/moss-live.js';
 
 export async function buildApp(opts: FastifyServerOptions = {}) {
   requireSecret('INTERNAL_SECRET', process.env.INTERNAL_SECRET);
@@ -31,6 +32,7 @@ export async function buildApp(opts: FastifyServerOptions = {}) {
   await fastify.register(messagesRoutes);
   await fastify.register(embeddingsRoutes);
   await fastify.register(audioRoutes);
+  await fastify.register(mossLiveRoutes);
 
   fastify.get('/health', async () => ({ status: 'ok' }));
 

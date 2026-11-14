@@ -11,6 +11,7 @@
 | TTS 流式（PCM16 帧） | `POST https://ai.rosiwit.com/gateway/api/v1/audio/speech/stream` | `POST http://192.168.31.45:3100/v1/audio/speech/stream` |
 | ASR 实时（WS） | `wss://ai.xzrobot.com/gateway/api/v1/audio/transcriptions/stream` | `ws://192.168.31.45:3100/v1/audio/transcriptions/stream` 或 `wss://192.168.31.45/gateway/api/v1/audio/transcriptions/stream` |
 | MOSS 云端转写 | `POST https://ai.xzrobot.com/api/v1/moss/transcriptions` | `POST http://192.168.31.45:3100/api/v1/moss/transcriptions` |
+| MOSS-Live 实时对话 | `wss://ai.xzrobot.com/api/v1/moss/realtime` | `ws://192.168.31.45:3100/api/v1/moss/realtime` |
 
 根路径 `/v1/audio/*` 也做了同样的反代（`https://ai.rosiwit.com/v1/audio/...`），方便 OpenAI SDK 兼容客户端。
 
@@ -211,13 +212,43 @@ location /api/v1/ {
 
 说明：`file_id` 需要提前通过 MOSS 官方 `/v1/files` 上传获得，网关本期没有代理文件上传接口。
 
+## MOSS-Live 实时对话（moss-live-1.0）
+
+网关把 MOSS 官方的全双工实时会话收口到网关 Key 下，做透明 WebSocket 代理，不解析会话事件。
+
+### 入口与鉴权
+
+```text
+wss://ai.xzrobot.com/api/v1/moss/realtime
+```
+
+- 服务端客户端：`Authorization: Bearer <网关 Key>`
+- 浏览器/设备：`?api_key=<网关 Key>` 或 `?token=<网关 Key>`
+- 需要长期记忆时加 `?user=<稳定用户ID>`，网关会原样带到 MOSS（配合 `attach_session.memory_scope=user`）
+
+网关固定使用模型 `moss-live-1.0`，上游为 `wss://api.mosi.cn/v1/realtime?model=moss-live-1.0`。
+
+### 连接流程
+
+1. 客户端连接成功后发送 `{"action":"attach_session","session_id":null}`（需要长期记忆时附 `memory_scope:"user"`）
+2. 收到 `session_attached` 后按需要发送 `session.update` / `change_voice` / `media.configure` / `mic_state`
+3. 上行音频为 16 kHz 单声道 PCM16 小端二进制帧，下行默认 48 kHz PCM16；播放回执（`playback.chunk.completed` / `playback.completed`）按 MOSS 文档发送
+4. 网关只转发文本帧和二进制帧；客户端断开即断开上游，上游关闭时用相同 close code 关闭客户端
+
+### 限制
+
+- 本期不做 `async` 任务查询、`/v1/realtime/interpret` 同声传译、`delegation` 后台执行器
+- 不按 token/时长计费，不写 `UsageRecord`
+- 上游连接超时 10 秒；会话时长受 nginx 3600 秒限制
+- nginx `/api/v1/` 已配置 `Upgrade` / `Connection`，无需额外 location
+
 ## 部署位置
 
 - 网关 provider：
   - `Voice` → `http://192.168.31.45:19811`（短音频 ASR / TTS）
   - `Voice-MOSS` → `http://192.168.31.34:8311`（会议转写 ASR，SSE）
   - `MOSS` → `https://api.mosi.cn`（MOSS 官方多说话人转写，`moss-transcribe-diarize-pro`）
-- 模型：`voice-asr`、`voice-asr-moss`、`voice-tts`、`moss-transcribe-diarize-pro`（价格 0）
+- 模型：`voice-asr`、`voice-asr-moss`、`voice-tts`、`moss-transcribe-diarize-pro`、`moss-live-1.0`（价格 0）
 - nginx：`ai-services.conf` 的 `/gateway/api/v1/audio/`、`/v1/audio/` 与 `/api/v1/` location（`proxy_buffering off`、`proxy_request_buffering off`、WS Upgrade、3600s）
 - 语音服务：45 上的 `enterprise-voice-api-45`（19811）；会议转写服务在 34 的 `8311` 端口。
 
