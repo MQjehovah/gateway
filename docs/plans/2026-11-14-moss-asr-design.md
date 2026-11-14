@@ -10,7 +10,7 @@
 - 上游：`POST https://api.mosi.cn/v1/audio/transcriptions`
 - 上游模型：`moss-transcribe-diarize-pro`
 - 网关公网入口：`POST https://ai.xzrobot.com/api/v1/moss/transcriptions`（网关内部路由 `/api/v1/moss/transcriptions`）
-- 通用入口保留：`POST /v1/audio/transcriptions?model=moss-transcribe-diarize-pro`（公网 `/gateway/api/v1/audio/transcriptions`）
+- 通用入口 `/v1/audio/transcriptions` 不再暴露 MOSS：解析到 MOSS provider 时返回 400 `use_moss_endpoint`
 - 网关模型名：`moss-transcribe-diarize-pro`（与官网一致，不套 `voice-*` 别名）
 
 对齐官网的输入与返回：
@@ -46,8 +46,8 @@
 
 `gateway/src/routes/audio.ts` 重构现有转写 handler，并注册两个入口共用同一 handler：
 
-- `POST /v1/audio/transcriptions`（原有通用入口，按 `model` 解析 provider）
-- `POST /api/v1/moss/transcriptions`（MOSS 专用公网前缀；模型固定为 `moss-transcribe-diarize-pro`，请求里可不传 `model`，传了也只接受该模型）
+- `POST /v1/audio/transcriptions`（原有通用入口，只服务 `voice-asr` / `voice-asr-moss`；解析到 MOSS provider 时返回 400 `use_moss_endpoint`）
+- `POST /api/v1/moss/transcriptions`（MOSS 专用公网前缀；模型固定为 `moss-transcribe-diarize-pro`，请求里可不传 `model`，传了也忽略）
 
 处理流程：
 1. 鉴权、限流保持 `authenticate + rateLimit`（不加 `quotaCheck`，音频不计费）。

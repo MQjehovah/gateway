@@ -260,7 +260,12 @@ async function forwardLegacyTranscription(
   return sendRequestResponse(reply, response, streamRequested);
 }
 
-async function handleTranscriptionJson(req: FastifyRequest, reply: any, forcedModel?: string) {
+async function handleTranscriptionJson(
+  req: FastifyRequest,
+  reply: any,
+  forcedModel?: string,
+  allowMoss = false
+) {
   const body: any = req.body && typeof req.body === 'object' ? req.body : {};
   const abort = new AbortController();
   const onClose = () => {
@@ -290,6 +295,9 @@ async function handleTranscriptionJson(req: FastifyRequest, reply: any, forcedMo
     if (resolved.config.providerType !== 'MOSS') {
       return asrError(reply, 400, 'JSON input is only supported for MOSS transcription', 'json_input_unsupported');
     }
+    if (!allowMoss) {
+      return asrError(reply, 400, 'use /api/v1/moss/transcriptions for MOSS transcription', 'use_moss_endpoint');
+    }
 
     const upstreamBody = { ...body, model: ASR_UPSTREAM_MODELS[model] ?? model };
     const response = await undiciRequest(
@@ -312,10 +320,15 @@ async function handleTranscriptionJson(req: FastifyRequest, reply: any, forcedMo
   }
 }
 
-async function handleTranscription(req: FastifyRequest, reply: any, forcedModel?: string) {
+async function handleTranscription(
+  req: FastifyRequest,
+  reply: any,
+  forcedModel?: string,
+  allowMoss = false
+) {
   const contentType = String(req.headers['content-type'] || '');
   if (contentType.includes('application/json')) {
-    return handleTranscriptionJson(req, reply, forcedModel);
+    return handleTranscriptionJson(req, reply, forcedModel, allowMoss);
   }
   if (!contentType.includes('multipart/form-data')) {
     return asrError(reply, 400, 'multipart/form-data required', 'invalid_multipart');
@@ -354,6 +367,9 @@ async function handleTranscription(req: FastifyRequest, reply: any, forcedModel?
     }
 
     if (resolved.config.providerType === 'MOSS') {
+      if (!allowMoss) {
+        return asrError(reply, 400, 'use /api/v1/moss/transcriptions for MOSS transcription', 'use_moss_endpoint');
+      }
       return await forwardMossTranscription(reply, resolved.config, model, input.fields, input.file, streamRequested, abort.signal);
     }
     return await forwardLegacyTranscription(reply, resolved.config, model, input.fields, input.file, streamRequested, abort.signal);
@@ -379,7 +395,7 @@ export async function audioRoutes(fastify: FastifyInstance) {
   // ---------- ASR: MOSS 专用入口（模型固定为 moss-transcribe-diarize-pro） ----------
   fastify.post('/api/v1/moss/transcriptions', {
     preHandler: [fastify.authenticate, fastify.rateLimit]
-  }, (req, reply) => handleTranscription(req, reply, MOSS_MODEL));
+  }, (req, reply) => handleTranscription(req, reply, MOSS_MODEL, true));
 
   // ---------- TTS: JSON -> wav ----------
   fastify.post('/v1/audio/speech', {

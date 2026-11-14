@@ -127,12 +127,9 @@ wss://ai.xzrobot.com/gateway/api/v1/audio/transcriptions/stream?model=voice-asr&
 
 ### 入口
 
-| 入口 | 说明 |
-|---|---|
-| `POST https://ai.xzrobot.com/api/v1/moss/transcriptions` | MOSS 专用入口，模型固定为 `moss-transcribe-diarize-pro`，请求里可省略 `model` |
-| `POST https://ai.xzrobot.com/gateway/api/v1/audio/transcriptions` | 通用入口，需传 `model=moss-transcribe-diarize-pro` |
+`POST https://ai.xzrobot.com/api/v1/moss/transcriptions`
 
-两种入口都使用 `Authorization: Bearer <网关 API Key>`，共享限流。
+MOSS 转写只通过这个入口提供，模型固定为 `moss-transcribe-diarize-pro`，请求里不需要 `model`。通用入口 `/gateway/api/v1/audio/transcriptions` 解析到 MOSS provider 时会返回 `400 use_moss_endpoint`，避免同一能力出现两个地址。两种入口都使用 `Authorization: Bearer <网关 API Key>`，共享限流。
 
 ### 输入方式
 
@@ -183,6 +180,7 @@ curl -N -X POST "https://ai.xzrobot.com/api/v1/moss/transcriptions" \
 - 超过上限返回 `413 file_too_large`
 - JSON 输入必须且只能传 `file_id` / `url` / `audio_url` 之一，否则 `400 invalid_input_source`
 - 本期不支持 `async=true`，返回 `400 async_not_supported`
+- 通用音频入口不暴露 MOSS：`/v1/audio/transcriptions` 解析到 MOSS provider 时返回 `400 use_moss_endpoint`
 - 老的 `voice-asr` / `voice-asr-moss` 仍限 30MB，不受 `AUDIO_MAX_FILE_MB` 放宽影响
 
 ### 部署
